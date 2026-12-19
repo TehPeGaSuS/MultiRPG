@@ -525,10 +525,13 @@ class GameEngine:
     async def cmd_removeme(self, nick, network) -> tuple:
         p = await self.db.get_player_by_nick(nick, network)
         if not p: return "You are not logged in.", []
+        removed = f"{nick} removed their account, {utag(p)}, the {p['class']}."
+        if any(x["id"] == p["id"] for x in self._quest["questers"]):
+            broadcasts = await self._drop_questers({p["id"]}, removed)
+        else:
+            broadcasts = [broadcast_all(removed)]
         await self.db.delete_player(p["id"])
-        return (f"Account {p['username']} removed.",
-                [broadcast_all(f"{nick} removed their account, "
-                               f"{utag(p)}, the {p['class']}.")])
+        return f"Account {p['username']} removed.", broadcasts
 
     async def cmd_del(self, admin_nick, target) -> tuple:
         """Admin: permanently delete a player's account."""
@@ -599,11 +602,11 @@ class GameEngine:
         }
         return f"Silent mode {mode}: {labels.get(mode, 'unknown mode')}."
 
-    # ── Questers who are gone through no fault of their own ──────────────────
+    # ── Taking questers off the quest ────────────────────────────────────────
 
     async def _drop_questers(self, ids, lead) -> list:
-        """Take players off the active quest. It isn't the others' doing, so no
-        penalties: the quest carries on with whoever is left, and is only
+        """Take players off the active quest. It isn't the others' doing, so they
+        aren't penalized: the quest carries on with whoever is left, and is only
         cancelled (and the next one delayed) once fewer than quest_min_questers
         remain. `lead` opens the announcement."""
         q = self._quest
@@ -702,21 +705,15 @@ class GameEngine:
     # ── Quest penalty check ───────────────────────────────────────────────────
 
     async def _qpc(self, player) -> list:
-        q = self._quest
-        if not q["questers"]: return []
-        if not any(x["id"] == player["id"] for x in q["questers"]): return []
-        q["questers"] = []
-        q["qtime"]    = int(time.time()) + 43200
-        for p in await self._online_players():
-            await self.db.add_penalty(p["id"], int(15 * (RP_PEN_STEP ** p["level"])), "pen_quest")
-        await self.db.clear_quest()
-        await self.db.commit()
-        # Check if reset was deferred waiting for quest to end
-        await self.check_win_condition()
-        return [broadcast_all(
-            f"{utag(player)}'s actions have brought the wrath of the gods "
-            "upon the realm. Hell rains down upon you all."
-        )]
+        """A quester did something that earns a penalty: they alone pay the
+        quest penalty and leave the quest; the others carry on without them."""
+        if not any(x["id"] == player["id"] for x in self._quest["questers"]): return []
+        pen = int(15 * (RP_PEN_STEP ** player["level"]))
+        await self.db.add_penalty(player["id"], pen, "pen_quest")
+        return await self._drop_questers(
+            {player["id"]},
+            f"{utag(player)} has angered the gods and been thrown off the quest. "
+            f"Penalty: {fmt_time(pen)}.")
 
     # ── Main tick ─────────────────────────────────────────────────────────────
 

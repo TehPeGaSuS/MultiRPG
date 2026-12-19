@@ -623,10 +623,10 @@ of their TTL, or b) one item loses 10% of its value.</p>
 <h2>Quests</h2>
 <p>Four level {win_level}+ users that have been online for more than 10 hours are chosen to go on a
 quest. There are two types: <em>time-based</em> (lasting 12–24 hours) and
-<em>grid-based</em> (questers must walk to two map coordinates). On success, all four
-questers have 25% of their TTL removed. If any quester is penalized before the quest ends,
-all online users suffer a p15 punishment.</p>
-<p>A quester who is gone through no fault of their own is taken off the quest instead, with no
+<em>grid-based</em> (questers must walk to two map coordinates). On success, the
+questers still on it have 25% of their TTL removed. A quester who is penalized before the quest
+ends is thrown off it and suffers an extra p15 punishment alone. The others are not penalized.</p>
+<p>A quester who is gone through no fault of their own is taken off the quest with no
 penalties: if a quester isn't in the channel when the bot rejoins, they have 10 minutes to
 come back (rejoin, or <code>LOGIN</code>). The quest carries on with whoever is left.</p>
 <p>If a network's bot is away for 10 minutes, that network's players are <em>frozen</em> 🟡: still
