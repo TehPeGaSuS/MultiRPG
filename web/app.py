@@ -485,7 +485,7 @@ all networks — you cannot register the same name on two different networks.</p
 
 <h2>Logging In</h2>
 <pre>/msg MultiRPG LOGIN &lt;char name&gt; &lt;password&gt;</pre>
-<p class="note">This is a p0 (see <a href="#penalties">Penalties</a>) command.</p>
+<p class="note">This is a p0 (see <a href="#penalties">Penalties</a>) command. Log in from the network you registered on.</p>
 
 <h2>Logging Out</h2>
 <pre>/msg MultiRPG LOGOUT</pre>
@@ -738,7 +738,8 @@ bot isn't on its configured nick there, it runs that network's <code>nick_recove
 <pre>/msg MultiRPG IDENTIFY DALnet</pre>
 
 <h3>FORCELOGIN &lt;character&gt; &lt;nick&gt; &lt;network&gt; [userhost]</h3>
-<p>Logs a character in as the given IRC nick without their password. If the userhost is
+<p>Logs a character in as the given IRC nick without their password. The network must
+be the one the character was registered on. If the userhost is
 left out, the bot looks it up with WHO.</p>
 <pre>/msg MultiRPG FORCELOGIN Manderz Amanda SwiftIRC</pre>
 

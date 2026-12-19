@@ -188,7 +188,7 @@ When a round ends, the bot announces it in every channel and waits 60 seconds. T
 
 A quester who leaves on purpose (quit, part, kick, logout, nick change, talking) is thrown off the quest and pays the quest penalty alone, on top of the usual one for what they did. A quester who is gone through no fault of their own is taken off the quest without a penalty: when the bot rejoins and a quester isn't in the channel, the channels are told and that player has 10 minutes to come back (rejoin, or `LOGIN`) before leaving the quest; `REMOVEME` or an admin `DEL` takes them off at once. Either way the other questers are not penalized, and the quest carries on with whoever is left. It is only cancelled, and the next one delayed by 12 hours, when fewer than `quest_min_questers` (default 1) remain.
 
-If a network's bot has been away (disconnected, or not back in its channel) for 10 minutes, that network's players are **frozen**: they stay logged in, but don't idle, move, battle or get penalized until the bot is back and they're picked up by the WHO. Questers among them leave the quest, again with no penalties. The channels are told when a network freezes and when it is back. If every network is away at once, the problem is almost certainly the bot's own host, so the whole game simply waits, just as it does while the bot isn't running. On the website, players are 🟢 online, 🟡 frozen or 🔴 offline.
+If a network's bot has been away (disconnected, or not back in its channel) for 10 minutes, that network's players are **frozen**: they stay logged in, but don't idle, move, battle or get penalized until the bot is back and they're picked up by the WHO. Questers among them leave the quest, again with no penalties. The channels are told when a network freezes and when it is back. The bot PINGs a server that has been silent for 2 minutes, and reconnects if it gets no answer within another minute. A bot that is kicked from its channel tries to rejoin after 5 seconds, then every minute. If every network is away at once, the problem is almost certainly the bot's own host, so the whole game simply waits, just as it does while the bot isn't running. On the website, players are 🟢 online, 🟡 frozen or 🔴 offline.
 
 A bot that is down when a scheduled round end passes does not make it up when it comes back. An admin can run `ENDROUND` to reset on demand.
 
@@ -223,7 +223,7 @@ All commands are sent via **private message** to the bot. Talking in the channel
 | Command | Description |
 |---|---|
 | `REGISTER <name> <pass> <class>` | Create a character. Name ≤16 chars, class ≤30 chars. |
-| `LOGIN <name> <pass>` | Log in. |
+| `LOGIN <name> <pass>` | Log in, from the network the character was registered on. |
 | `LOGOUT` | Log out (penalty). |
 | `NEWPASS <password>` | Change your password. |
 | `ALIGN <good\|neutral\|evil>` | Change alignment. |

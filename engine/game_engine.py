@@ -288,13 +288,11 @@ class GameEngine:
                        password, userhost="") -> tuple:
         """Returns (ok, private_msg, [Broadcast]). Only a successful login is
         announced; failures and "already logged in" stay private."""
-        p = await self.db.get_player(username, network)
+        p = await self.db.get_player_any_network(username)
         if not p:
-            # Try any network — usernames are globally unique
-            p = await self.db.get_player_any_network(username)
-            if not p:
-                return False, "No such account. Use REGISTER to create one.", []
-            # Allow login from any network
+            return False, "No such account. Use REGISTER to create one.", []
+        if p["network"] != network:   # characters belong to the network they registered on
+            return False, f"{p['username']} belongs to {p['network']}. Log in from there.", []
         if not self.db.verify_password(password, p["password_hash"]):
             return False, "Wrong password.", []
         if self.db.needs_rehash(p["password_hash"]):
@@ -525,12 +523,12 @@ class GameEngine:
     async def cmd_removeme(self, nick, network) -> tuple:
         p = await self.db.get_player_by_nick(nick, network)
         if not p: return "You are not logged in.", []
+        await self.db.delete_player(p["id"])
         removed = f"{nick} removed their account, {utag(p)}, the {p['class']}."
         if any(x["id"] == p["id"] for x in self._quest["questers"]):
             broadcasts = await self._drop_questers({p["id"]}, removed)
         else:
             broadcasts = [broadcast_all(removed)]
-        await self.db.delete_player(p["id"])
         return f"Account {p['username']} removed.", broadcasts
 
     async def cmd_del(self, admin_nick, target) -> tuple:
@@ -540,12 +538,12 @@ class GameEngine:
         if p["is_admin"]:
             return (f"{p['username']} is an admin. Run DELADMIN {p['username']} "
                     "first if you really want to delete it."), []
+        await self.db.delete_player(p["id"])
         removed = f"{utag(p)}'s account was removed by an admin."
         if any(x["id"] == p["id"] for x in self._quest["questers"]):
             broadcasts = await self._drop_questers({p["id"]}, removed)
         else:
             broadcasts = [broadcast_all(removed)]
-        await self.db.delete_player(p["id"])
         return f"Account {p['username']} deleted.", broadcasts
 
     async def cmd_push(self, admin_nick, network, target, seconds) -> tuple:
@@ -649,9 +647,9 @@ class GameEngine:
         questers  = {x["id"] for x in self._quest["questers"]}
         for pid, deadline in list(self._quest_absent.items()):
             p = await self.db.get_player_by_id(pid)
-            if pid not in questers or not p or p["is_online"]:
+            if pid not in questers or (p and p["is_online"]):
                 del self._quest_absent[pid]
-            elif now >= deadline:
+            elif not p or now >= deadline:   # account gone (DELOLD), or out of time
                 late.add(pid)
         if not late: return []
         names = ", ".join(f"{x['username']}@{x['network']}"
@@ -721,6 +719,7 @@ class GameEngine:
         if not self._lasttime:
             return []   # bot hasn't joined channel yet
         if self.paused:
+            self._lasttime = int(time.time())   # paused time doesn't count as idling
             return []   # PAUSE mode active
         if self.bot_networks and self.frozen_networks() >= set(self.bot_networks):
             # Every network is away (most likely the bot's own host): the whole
@@ -765,6 +764,7 @@ class GameEngine:
         msgs    = self._announce_frozen()
         online  = await self._online_players()
         if not online:
+            self._lasttime = int(time.time())   # or the next login gets all this time
             return msgs
 
         n       = len(online)
@@ -1170,6 +1170,8 @@ class GameEngine:
         p = await self.db.get_player_any_network(username)
         if not p:
             return False, f"No character '{username}' exists."
+        if p["network"].lower() != network.lower():
+            return False, f"{p['username']} belongs to {p['network']}, not {network}."
         
         # If no userhost provided, preserve existing one or mark as needing WHO
         if not userhost and p.get("userhost"):

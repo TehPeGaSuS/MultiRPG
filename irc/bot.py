@@ -1,11 +1,14 @@
 """irc/bot.py — IRC adapter. All player commands via PM only."""
-import asyncio, base64, logging
+import asyncio, base64, logging, time
 from typing import Optional
 from engine.game_engine import GameEngine, Broadcast, broadcast_net, resolve_bot_tags
 from version import __version__, REPO_URL
 import updatecheck
 
 log = logging.getLogger(__name__)
+
+PING_AFTER   = 120   # secs of silence from the server before we PING it
+PING_TIMEOUT = 60    # secs it then gets to say anything before we reconnect
 
 class IRCBot:
     def __init__(self, network_name, host, port, channel, nick, engine,
@@ -44,6 +47,8 @@ class IRCBot:
         self._auto_logged_in: list = []  # nicks matched during WHO (for 315 summary)
         self._pending_forcelogin = None  # (char, nick, channel, network) waiting for WHO
         self._registered     = False     # per-connection state, reset in _connect
+        self._joined         = False     # in our channel
+        self._join_at        = 0         # when _join_loop may next send JOIN
         self._sasl_ok        = False
         self._sasl_rejected  = False
         self._regain_tries   = 0
@@ -53,13 +58,27 @@ class IRCBot:
             self.engine.net_down(self.network_name)   # until we're back in the channel
             try:
                 await self._connect()
-                await asyncio.gather(self._recv_loop(), self._send_loop(),
-                                     self._regain_loop())
+                await self._run_connection()
             except Exception as e:
                 log.error(f"[{self.network_name}] {e}", exc_info=True)
-            self._connected = False
+            finally:
+                self._connected = False
+                if self._writer: self._writer.close()
+                self._writer = None
             log.info(f"[{self.network_name}] Reconnecting in {self.reconnect_delay}s...")
             await asyncio.sleep(self.reconnect_delay)
+
+    async def _run_connection(self):
+        """Run the connection's loops until one of them ends, then stop the rest:
+        a lost link is only noticed by the loop that was using it."""
+        tasks = [asyncio.create_task(c) for c in (
+            self._recv_loop(), self._send_loop(), self._regain_loop(), self._join_loop())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks: t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for t in done: t.result()   # raise what ended it, if anything did
 
     async def _connect(self):
         log.info(f"[{self.network_name}] Connecting to {self.host}:{self.port}")
@@ -78,6 +97,8 @@ class IRCBot:
         if self.server_pass: await self._raw(f"PASS {self.server_pass}")
         self.current_nick = self.nick   # fresh connection: start from the configured nick
         self._registered  = False
+        self._joined      = False
+        self._join_at     = 0
         self._sasl_ok     = False
         self._sasl_rejected = False   # server refused our SASL password (904)
         self._regain_tries = 0
@@ -89,15 +110,33 @@ class IRCBot:
         await self._raw(f"NICK {self.nick}")
         await self._raw(f"USER multirpg 0 * :Multi IdleRPG Bot")
 
+    async def _readline(self):
+        """Next line from the server. A link that died without being closed just
+        goes quiet, so PING a silent server and give up if it stays silent."""
+        try:
+            return await asyncio.wait_for(self._reader.readline(), PING_AFTER)
+        except asyncio.TimeoutError:
+            await self._raw(f"PING :{self.network_name}")
+        try:
+            return await asyncio.wait_for(self._reader.readline(), PING_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise ConnectionError(f"no reply to PING in {PING_TIMEOUT}s") from None
+
     async def _recv_loop(self):
         while self._connected:
             try:
-                line = await self._reader.readline()
-                if not line: break
-                await self._handle_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+                line = await self._readline()
             except asyncio.CancelledError: break
             except Exception as e:
                 log.error(f"[{self.network_name}] recv: {e}"); break
+            if not line: break
+            try:
+                await self._handle_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+            except asyncio.CancelledError: break
+            except ConnectionError as e:
+                log.error(f"[{self.network_name}] recv: {e}"); break
+            except Exception as e:   # one bad line mustn't cost us the connection
+                log.error(f"[{self.network_name}] Error handling a line: {e}", exc_info=True)
 
     async def _send_loop(self):
         log.info(f"[{self.network_name}] _send_loop started")
@@ -235,6 +274,7 @@ class IRCBot:
             # 001 — welcome / registered
             if cmd2 == "001":
                 if len(parts) > 2: self.current_nick = parts[2]   # the nick the server really gave us
+                self._join_at = time.time() + 60   # we JOIN below; _join_loop only retries
                 self._registered = True
                 log.info(f"[{self.network_name}] Registered. Joining {self.channel}")
                 taken = self.current_nick.lower() != self.nick.lower()
@@ -370,6 +410,7 @@ class IRCBot:
         if command == "JOIN":
             if usernick == self.current_nick:
                 log.info(f"[{self.network_name}] Joined {self.channel}.")
+                self._joined = True
                 # Build prev_online map for WHO-based auto-login
                 prev = await self.engine.db.get_previously_online(self.network_name)
                 self._prev_online = {
@@ -426,6 +467,18 @@ class IRCBot:
                     # Back on our nick without SASL: identify for it now
                     await self._identify()
             return
+
+        # We were kicked (or made to part): the channel is out of sight until
+        # _join_loop gets us back in and the WHO sorts out who is still there
+        if command in ("KICK", "PART") and len(parts) > 2:
+            gone = (parts[3] if len(parts) > 3 else "") if command == "KICK" else usernick
+            if gone.lower() == self.current_nick.lower():
+                if parts[2].lstrip(":").lower() == self.channel.lower():
+                    log.warning(f"[{self.network_name}] No longer in {self.channel}: {line}")
+                    self._joined  = False
+                    self._join_at = time.time() + 5
+                    self.engine.net_down(self.network_name)
+                return
 
         # Ignore our own messages for all other commands
         if usernick == self.current_nick:
@@ -506,6 +559,16 @@ class IRCBot:
                 log.warning(f"[{self.network_name}] Last try for {self.nick}; "
                             "an admin can run IDENTIFY to try again")
             await self._recover_nick()
+
+    async def _join_loop(self):
+        """Keep trying to join while we're not in the channel: 5 seconds after a
+        kick, then every minute (we may be banned, or the channel invite-only)."""
+        while self._connected:
+            await asyncio.sleep(1)
+            if not self._registered or self._joined or time.time() < self._join_at: continue
+            self._join_at = time.time() + 60
+            log.info(f"[{self.network_name}] Not in {self.channel}; trying to join")
+            await self._raw(f"JOIN {self.channel}")
 
     async def cmd_identify(self) -> str:
         """Admin IDENTIFY: identify to services, or run nick_recover when we're

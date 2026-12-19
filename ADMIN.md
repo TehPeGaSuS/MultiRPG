@@ -126,7 +126,7 @@ Identify the bot to services on a network (default: the one you're messaging fro
 ```
 
 ### `FORCELOGIN <character> <nick> <network> [userhost]`
-Log a character in as the given IRC nick, without their password. If you leave out the userhost, the bot looks it up with WHO.
+Log a character in as the given IRC nick, without their password. The network must be the one the character was registered on. If you leave out the userhost, the bot looks it up with WHO.
 
 ```
 /msg MultiRPG FORCELOGIN Manderz Amanda SwiftIRC

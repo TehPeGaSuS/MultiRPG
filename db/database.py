@@ -356,6 +356,9 @@ class Database:
         await self.conn.commit()
 
     async def delete_player(self, pid):
+        # Events outlive their players: unlink them, or the foreign key blocks this
+        for col in ("player1_id", "player2_id"):
+            await self.conn.execute(f"UPDATE events SET {col}=NULL WHERE {col}=?", (pid,))
         await self.conn.execute("DELETE FROM players WHERE id=?", (pid,))
         await self.conn.commit()
 
@@ -365,6 +368,10 @@ class Database:
             "SELECT COUNT(*) as n FROM players WHERE is_online=0 AND last_login<?", (cutoff,)) as c:
             row = await c.fetchone()
             count = row["n"] if row else 0
+        for col in ("player1_id", "player2_id"):
+            await self.conn.execute(
+                f"UPDATE events SET {col}=NULL WHERE {col} IN "
+                "(SELECT id FROM players WHERE is_online=0 AND last_login<?)", (cutoff,))
         await self.conn.execute(
             "DELETE FROM players WHERE is_online=0 AND last_login<?", (cutoff,))
         await self.conn.commit()
