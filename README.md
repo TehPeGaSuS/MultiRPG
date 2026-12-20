@@ -70,6 +70,11 @@ quest_min_questers = 1          # a quest that loses questers is cancelled below
 [web]
 host = "0.0.0.0"
 port = 8080
+rate_limit  = 60                # max requests per visitor IP per window
+rate_window = 60                # window size in seconds
+# Proxies whose CF-Connecting-IP / X-Forwarded-For headers are believed. Add yours
+# if it isn't on this machine (e.g. Docker), or all visitors share one rate limit.
+trusted_proxies = ["127.0.0.0/8", "::1"]
 
 [[networks]]
 name       = "SwiftIRC"
@@ -223,7 +228,7 @@ All commands are sent via **private message** to the bot. Talking in the channel
 | Command | Description |
 |---|---|
 | `REGISTER <name> <pass> <class>` | Create a character. Name ≤16 chars, class ≤30 chars. |
-| `LOGIN <name> <pass>` | Log in, from the network the character was registered on. |
+| `LOGIN <name> <pass>` | Log in, from the network the character was registered on. You must be in the channel, and each nick can have one character online. |
 | `LOGOUT` | Log out (penalty). |
 | `NEWPASS <password>` | Change your password. |
 | `ALIGN <good\|neutral\|evil>` | Change alignment. |
@@ -257,7 +262,9 @@ All commands are sent via **private message** to the bot. Talking in the channel
 
 See [ADMIN.md](ADMIN.md) for the full reference. Quick list:
 
-`HOG` `FORCEQUEST` `ENDROUND` `PAUSE` `SILENT <0-3>` `CLEARQ` `PUSH <user> <secs>` `CHPASS <user> <pass>` `CHCLASS <user> <class>` `CHUSER <user> <newname>` `DEL <user>` `DELOLD <days>` `MKADMIN <user>` `DELADMIN <user>` `RELOGIN` `FORCELOGIN <character> <nick> <network> [userhost]` `IDENTIFY [network]`
+`HOG` `FORCEQUEST` `ENDROUND` `PAUSE` `SILENT <0-3>` `CLEARQ` `PUSH <user> <secs>` `CHPASS <user> <pass>` `CHCLASS <user> <class>` `CHUSER <user> <newname>` `DEL <user>` `DELOLD <days>` `MKADMIN <user>` `DELADMIN <user>` `RELOGIN` `FORCELOGIN <character> <nick> <network>` `IDENTIFY [network]`
+
+Admin commands only work from the channel, with the same `user@host` the admin character logged in with. If your host changed, `LOGIN` again.
 
 To make yourself admin, first register a character, then run directly against the database:
 ```bash

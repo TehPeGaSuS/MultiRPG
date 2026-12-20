@@ -177,7 +177,7 @@ async def resolve_battle(db: Database, challenger, opponent,
         base = 20 if (bot and not collision) else o["level"] // 4
         gain    = int(max(base, 7) / 100 * c["ttl"])
         new_ttl = max(0, c["ttl"] - gain)
-        await db.update_ttl(c["id"], new_ttl)
+        await db.reduce_ttl(c["id"], gain)
         msg = f"{verb} {fmt_time(gain)} is removed from {utag(c)}'s clock."
         msgs += [broadcast_all(msg),
                  broadcast_all(f"{utag(c)} reaches next level in {fmt_time(new_ttl)}.")]
@@ -298,7 +298,12 @@ class GameEngine:
         if self.db.needs_rehash(p["password_hash"]):
             await self.db.change_password(p["id"], password)
         if p["is_online"]:
+            if p["current_nick"] == nick and userhost:   # their host may have changed
+                await self.db.update_userhost(p["id"], userhost)
             return False, "You are already logged in.", []
+        other = await self._online_as(nick, network)
+        if other:
+            return False, f"You are already logged in as {other}. One character per nick.", []
         await self.db.set_online(p["id"], nick, channel, userhost)
         priv = (
             f"Logon successful. {username}, the level {p['level']} "
@@ -310,6 +315,11 @@ class GameEngine:
         )
         return True, priv, [chan]
 
+    async def _online_as(self, nick, network) -> Optional[str]:
+        """Name of the character this nick is logged in as, if any."""
+        p = await self.db.get_player_by_nick(nick, network)
+        return p["username"] if p and p["is_online"] else None
+
     async def on_register(self, username, network, nick, channel,
                           password, char_class, userhost="") -> tuple:
         """Returns (ok, private_msg, [Broadcast]). All players start neutral."""
@@ -319,6 +329,10 @@ class GameEngine:
             return False, "Character names may not begin with #.", []
         if len(char_class) > 30:
             return False, "Character classes must be < 31 chars.", []
+
+        other = await self._online_as(nick, network)
+        if other:
+            return False, f"You are already logged in as {other}. One character per nick.", []
 
         # Global uniqueness — username must be unique across ALL networks
         existing = await self.db.get_player_any_network(username)
@@ -551,7 +565,7 @@ class GameEngine:
         if not p: return f"No such username {target}.", []
         seconds = min(seconds, p["ttl"])
         new_ttl = max(0, p["ttl"] - seconds)
-        await self.db.update_ttl(p["id"], new_ttl)
+        await self.db.reduce_ttl(p["id"], seconds)
         await self.db.commit()
         msg = (f"{admin_nick} pushed {utag(p)} {fmt_time(seconds)} "
                f"toward level {p['level'] + 1}. Next level in {fmt_time(new_ttl)}.")
@@ -563,6 +577,12 @@ class GameEngine:
     async def cmd_delold(self, days: float) -> str:
         n = await self.db.delete_old_accounts(days)
         return f"{n} accounts removed."
+
+    async def cmd_setadmin(self, target, is_admin: bool) -> str:
+        p = await self.db.get_player_any_network(target)
+        if not p: return f"No such username {target}."
+        await self.db.set_admin(p["id"], is_admin)
+        return f"{p['username']} is {'now' if is_admin else 'no longer'} an admin."
 
     async def cmd_chpass(self, target, pw) -> str:
         p = await self.db.get_player_any_network(target)
@@ -780,14 +800,8 @@ class GameEngine:
         log.debug(f"Tick: {n} online, elapsed={elapsed}s")
 
         # ── TTL countdown ─────────────────────────────────────────────────────
-        levelled_ids = set()
         for p in online:
-            new_ttl = p["ttl"] - elapsed
-            if new_ttl < 1:
-                levelled_ids.add(p["id"])
-                await self.db.update_ttl(p["id"], 0)
-            else:
-                await self.db.update_ttl(p["id"], new_ttl)
+            await self.db.reduce_ttl(p["id"], elapsed)
             # Accumulate total idle time
             await self.db.conn.execute(
                 "UPDATE players SET idled=idled+? WHERE id=?", (elapsed, p["id"]))
@@ -796,6 +810,9 @@ class GameEngine:
         await self.db.commit()
 
         # Process level-ups after committing TTL changes
+        ids = {p["id"] for p in online}
+        levelled_ids = [p["id"] for p in await self._online_players()
+                        if p["id"] in ids and p["ttl"] < 1]
         for pid in levelled_ids:
             lu_msgs = await self._do_level_up(pid)
             log.info(f"Level-up for pid={pid} produced {len(lu_msgs)} broadcasts")
@@ -803,12 +820,13 @@ class GameEngine:
 
         # ── Daily random events ───────────────────────────────────────────────
         try:
-            if random.random() < n      / ((20 * 86400) / sc): msgs.extend(await self._hand_of_god(online))
-            if random.random() < n      / ((24 * 86400) / sc): msgs.extend(await self._team_battle(online))
-            if random.random() < n      / ((8  * 86400) / sc): msgs.extend(await self._calamity(online))
-            if random.random() < n      / ((4  * 86400) / sc): msgs.extend(await self._godsend(online))
-            if random.random() < n_evil / ((8  * 86400) / sc): msgs.extend(await self._evilness(online))
-            if random.random() < n_good / ((12 * 86400) / sc): msgs.extend(await self._goodness(online))
+            for count, days, event in (
+                    (n,      20, self._hand_of_god), (n,      24, self._team_battle),
+                    (n,      8,  self._calamity),    (n,      4,  self._godsend),
+                    (n_evil, 8,  self._evilness),    (n_good, 12, self._goodness)):
+                if random.random() < count / ((days * 86400) / sc):
+                    # Fresh rows: level-ups and earlier events have changed the clocks
+                    msgs.extend(await event(await self._online_players()))
         except Exception as e:
             log.error(f"Daily event error: {e}", exc_info=True)
 
@@ -982,7 +1000,7 @@ class GameEngine:
                     for x in q["questers"]:
                         fp = fresh.get(x["id"])
                         if fp:
-                            await self.db.update_ttl(x["id"], int(fp["ttl"] * 0.75))
+                            await self.db.reduce_ttl(x["id"], fp["ttl"] - int(fp["ttl"] * 0.75))
                     q["questers"] = []
                     q["qtime"]    = int(time.time()) + 3600
                     await self.db.clear_quest()
@@ -1004,7 +1022,7 @@ class GameEngine:
             for x in q["questers"]:
                 fp = await self.db.get_player_by_id(x["id"])
                 if fp:
-                    await self.db.update_ttl(x["id"], int(fp["ttl"] * 0.75))
+                    await self.db.reduce_ttl(x["id"], fp["ttl"] - int(fp["ttl"] * 0.75))
             q["questers"] = []
             q["qtime"]    = now + 21600
             await self.db.clear_quest()
@@ -1158,39 +1176,20 @@ class GameEngine:
                                 f"Winner: {top3[0][0]['username'] if top3 else 'none'}")
         return broadcasts
 
-    async def cmd_forcelogin(self, username: str, nick: str, network: str, channel: str, userhost: str = "") -> tuple:
-        """Admin command: Force a character to be logged in with a specific nick on a network.
-        
-        If user is already logged in, updates their nick/userhost.
-        If userhost not provided, returns (ok, needs_who) to signal bot to capture via WHO.
-        
-        Returns (ok, (message_string, broadcasts)) or (ok, "needs_who") to wait for userhost.
-        """
-        # Check if character exists
+    async def cmd_forcelogin(self, username, nick, network, channel, userhost) -> tuple:
+        """Admin: log a character in as `nick`, who is in the channel. If it is
+        already online, its nick and host are updated. Returns (msg, broadcasts)."""
         p = await self.db.get_player_any_network(username)
-        if not p:
-            return False, f"No character '{username}' exists."
-        if p["network"].lower() != network.lower():
-            return False, f"{p['username']} belongs to {p['network']}, not {network}."
-        
-        # If no userhost provided, preserve existing one or mark as needing WHO
-        if not userhost and p.get("userhost"):
-            userhost = p["userhost"]
-        elif not userhost:
-            # Will capture via WHO - return special signal
-            return True, ("needs_who", nick, username, channel, network)
-        
-        # Log them in with userhost (updates if already online)
-        await self.db.set_online(p["id"], nick, channel, userhost=userhost)
-        
-        msg = f"{username} has been forcefully logged in as {nick}@{network} in {channel}."
-        if userhost:
-            msg += f" (userhost: {userhost})"
-        
-        # Broadcast to the network
-        bcast = broadcast_net(network, f"{username} has been forcefully logged in from {nick} on {network}.")
-        
-        return True, (msg, [bcast])
+        if not p: return f"No such username {username}.", []
+        if p["network"] != network:
+            return f"{p['username']} belongs to {p['network']}, not {network}.", []
+        other = await self._online_as(nick, network)
+        if other and other != p["username"]:
+            return f"{nick} is already logged in as {other}.", []
+        await self.db.set_online(p["id"], nick, channel, userhost)
+        return (f"{p['username']} has been forcefully logged in as {userhost} on {network}.",
+                [broadcast_net(network,
+                    f"{p['username']} has been forcefully logged in from {nick} on {network}.")])
 
     async def _hand_of_god(self, online) -> list:
         if not online: return []
@@ -1199,7 +1198,7 @@ class GameEngine:
         pct     = (5 + random.randint(0, 70)) / 100
         t       = int(pct * p["ttl"])
         if helping:
-            await self.db.update_ttl(p["id"], max(0, p["ttl"] - t))
+            await self.db.reduce_ttl(p["id"], t)
             HOG_HELP = [
                 f"The seas parted and a divine wind carried {utag(p)}'s vessel {fmt_time(t)} toward level {p['level'] + 1}.",
                 f"Neptune himself rose from the deep and blessed {utag(p)}, carrying them {fmt_time(t)} toward level {p['level'] + 1}.",
@@ -1281,7 +1280,7 @@ class GameEngine:
             return [broadcast_all(msg)]
         pct = (5 + random.randint(0, 7)) / 100
         t   = int(pct * p["ttl"])
-        await self.db.update_ttl(p["id"], max(0, p["ttl"] - t))
+        await self.db.reduce_ttl(p["id"], t)
         TEXTS = [
             f"{utag(p)} discovered a chest of gold doubloons washed ashore",
             f"{utag(p)} caught a legendary wind and made record time",
@@ -1313,7 +1312,7 @@ class GameEngine:
         msgs = [broadcast_all(msg)]
         for p in players:
             new_ttl = int(p["ttl"] * (1 - gain / 100))
-            await self.db.update_ttl(p["id"], new_ttl)
+            await self.db.reduce_ttl(p["id"], p["ttl"] - new_ttl)
             msgs.append(broadcast_all(
                 f"{utag(p)} reaches next level in {fmt_time(new_ttl)}."))
         await self.db.log_event("godsend", msg)
@@ -1350,8 +1349,8 @@ class GameEngine:
         if len(online) < 6: return []
         sample = random.sample(online, 6)
         a, b   = sample[:3], sample[3:]
-        sa = sum(eff_sum(await self.db.get_item_sum(p["id"]), p["alignment"]) for p in a)
-        sb = sum(eff_sum(await self.db.get_item_sum(p["id"]), p["alignment"]) for p in b)
+        sa = sum([eff_sum(await self.db.get_item_sum(p["id"]), p["alignment"]) for p in a])
+        sb = sum([eff_sum(await self.db.get_item_sum(p["id"]), p["alignment"]) for p in b])
         ra = random.randint(0, max(sa - 1, 0))
         rb = random.randint(0, max(sb - 1, 0))
         won  = ra >= rb
@@ -1361,7 +1360,7 @@ class GameEngine:
                 f"{'won' if won else 'lost'}! "
                 f"{fmt_time(gain)} {'removed from' if won else 'added to'} their clocks.")
         for p in a:
-            if won: await self.db.update_ttl(p["id"], max(0, p["ttl"] - gain))
+            if won: await self.db.reduce_ttl(p["id"], gain)
             else:   await self.db.add_penalty(p["id"], gain)
         await self.db.log_event("team_battle", msg)
         return [broadcast_all(msg)]

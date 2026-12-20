@@ -1,5 +1,5 @@
 """web/app.py — Leaderboard, live world map, and game info page."""
-import json, time, collections
+import ipaddress, json, time, collections
 from html import escape
 from pathlib import Path
 from aiohttp import web
@@ -8,10 +8,21 @@ from engine.locations import LOCATIONS
 from version import __version__, REPO_URL
 
 # ── Real IP (Cloudflare tunnel forwards CF-Connecting-IP) ─────────────────────
-def get_ip(req) -> str:
+def get_ip(req, trusted=()) -> str:
+    """The visitor's IP. The headers are believed only when the connection comes
+    from one of our own proxies: anyone else can write what they like in them."""
+    peer = (req.transport.get_extra_info("peername") or ("unknown",))[0] if req.transport else "unknown"
+    try:
+        addr = ipaddress.ip_address(peer)
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+    except ValueError:
+        return peer
+    if not any(addr in net for net in trusted):
+        return str(addr)
+    # The last X-Forwarded-For entry is the one our proxy added itself
     return (req.headers.get("CF-Connecting-IP")
-            or req.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or req.transport.get_extra_info("peername", ("unknown",))[0])
+            or req.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+            or str(addr))
 
 # ── Rate limiter — sliding window, in-memory ──────────────────────────────────
 class RateLimiter:
@@ -20,9 +31,14 @@ class RateLimiter:
         self.limit  = limit
         self.window = window
         self._hits: dict[str, collections.deque] = {}
+        self._swept = time.monotonic()
 
     def is_allowed(self, ip: str) -> bool:
         now    = time.monotonic()
+        if now - self._swept > self.window:   # forget IPs that went quiet
+            self._swept = now
+            self._hits = {k: d for k, d in self._hits.items()
+                          if d and d[-1] >= now - self.window}
         dq     = self._hits.setdefault(ip, collections.deque())
         cutoff = now - self.window
         while dq and dq[0] < cutoff:
@@ -35,8 +51,6 @@ class RateLimiter:
     def response_429(self):
         return web.Response(status=429, text="Too many requests — slow down.",
                             content_type="text/plain")
-
-_rl = RateLimiter()  # configured in create_app() from config
 
 STATIC = Path(__file__).parent / "static"
 
@@ -51,12 +65,14 @@ def create_app(db: Database, engine=None, networks=None, web_cfg=None) -> web.Ap
     rl_limit  = int(web_cfg.get("rate_limit",  60))
     rl_window = int(web_cfg.get("rate_window", 60))
     rl = RateLimiter(limit=rl_limit, window=rl_window)
+    trusted = [ipaddress.ip_network(n) for n in
+               web_cfg.get("trusted_proxies", ["127.0.0.0/8", "::1"])]
 
     @web.middleware
     async def _middleware(req, handler):
         import logging
         _log = logging.getLogger("web.access")
-        ip = get_ip(req)
+        ip = get_ip(req, trusted)
         if not rl.is_allowed(ip):
             _log.warning("%s RATE LIMITED %s %s", ip, req.method, req.path)
             return rl.response_429()
@@ -485,7 +501,8 @@ all networks — you cannot register the same name on two different networks.</p
 
 <h2>Logging In</h2>
 <pre>/msg MultiRPG LOGIN &lt;char name&gt; &lt;password&gt;</pre>
-<p class="note">This is a p0 (see <a href="#penalties">Penalties</a>) command. Log in from the network you registered on.</p>
+<p class="note">This is a p0 (see <a href="#penalties">Penalties</a>) command. Log in from the network you registered on. You must be
+in the channel, and each nick can have one character online.</p>
 
 <h2>Logging Out</h2>
 <pre>/msg MultiRPG LOGOUT</pre>
@@ -737,10 +754,10 @@ bot isn't on its configured nick there, it runs that network's <code>nick_recove
 <code>nick_regain_tries</code> count over.</p>
 <pre>/msg MultiRPG IDENTIFY DALnet</pre>
 
-<h3>FORCELOGIN &lt;character&gt; &lt;nick&gt; &lt;network&gt; [userhost]</h3>
+<h3>FORCELOGIN &lt;character&gt; &lt;nick&gt; &lt;network&gt;</h3>
 <p>Logs a character in as the given IRC nick without their password. The network must
-be the one the character was registered on. If the userhost is
-left out, the bot looks it up with WHO.</p>
+be the one the character was registered on. The nick must be in the channel there, and not
+already logged in as another character.</p>
 <pre>/msg MultiRPG FORCELOGIN Manderz Amanda SwiftIRC</pre>
 
 <h2>Player Management</h2>
@@ -808,7 +825,10 @@ async def handle_api_quest(req):
     import time
     q   = engine._quest
     now = int(time.time())
-    if not q["questers"]:
+    # The quest keeps the questers as they were at its start: show them as they are
+    db  = req.app["db"]
+    questers = [await db.get_player_by_id(x["id"]) or x for x in q["questers"]]
+    if not questers:
         data = {"active": False}
     elif q["type"] == 1:
         data = {
@@ -818,7 +838,7 @@ async def handle_api_quest(req):
             "time_left": max(0, q["qtime"] - now),
             "questers":  [{"username": x["username"], "network": x["network"],
                            "level": x["level"], "char_class": x["class"]}
-                          for x in q["questers"]],
+                          for x in questers],
         }
     else:
         target = q["p1"] if q["stage"] == 1 else q["p2"]
@@ -831,7 +851,7 @@ async def handle_api_quest(req):
             "questers": [{"username": x["username"], "network": x["network"],
                           "level": x["level"], "char_class": x["class"],
                           "x": x.get("pos_x", 0), "y": x.get("pos_y", 0)}
-                         for x in q["questers"]],
+                         for x in questers],
             "p1name": f"{q.get('p1name', '')} [{target[0]}, {target[1]}]".strip(),
             "p2name": f"{q.get('p2name', '')} [{q['p2'][0]}, {q['p2'][1]}]".strip() if q.get('p2') else "",
         }

@@ -1,7 +1,7 @@
 """irc/bot.py — IRC adapter. All player commands via PM only."""
-import asyncio, base64, logging, time
+import asyncio, base64, collections, logging, time
 from typing import Optional
-from engine.game_engine import GameEngine, Broadcast, broadcast_net, resolve_bot_tags
+from engine.game_engine import GameEngine, Broadcast, resolve_bot_tags
 from version import __version__, REPO_URL
 import updatecheck
 
@@ -43,9 +43,8 @@ class IRCBot:
         self._send_queue     = asyncio.Queue()
         self.broadcast_callback = None   # set by BotManager
         self.manager            = None   # set by BotManager (for sibling lookup)
-        self._prev_online: dict = {}     # userhost -> username for auto-login
-        self._auto_logged_in: list = []  # nicks matched during WHO (for 315 summary)
-        self._pending_forcelogin = None  # (char, nick, channel, network) waiting for WHO
+        self._members: dict = {}         # lower-case nick -> nick!user@host ("" until WHO says)
+        self._relogin = None             # players to log back in when the channel WHO ends
         self._registered     = False     # per-connection state, reset in _connect
         self._joined         = False     # in our channel
         self._join_at        = 0         # when _join_loop may next send JOIN
@@ -99,6 +98,8 @@ class IRCBot:
         self._registered  = False
         self._joined      = False
         self._join_at     = 0
+        self._members     = {}
+        self._relogin     = None
         self._sasl_ok     = False
         self._sasl_rejected = False   # server refused our SASL password (904)
         self._regain_tries = 0
@@ -301,66 +302,28 @@ class IRCBot:
                     await self._raw(f"NICK {self.current_nick}")
                 return
 
+            # 353 — NAMES: :server 353 botnick = #chan :@nick +nick
+            if cmd2 == "353":
+                if len(parts) > 5 and self._is_chan(parts[4]):
+                    for n in " ".join(parts[5:]).lstrip(":").split():
+                        n = n.lstrip("~&@%+!")
+                        self._members.setdefault(n.lower(), "")
+                return
+
             # 352 — WHO reply: :server 352 botnick #chan user host server nick H :0 realname
             if cmd2 == "352":
-                if len(parts) >= 8:
-                    who_nick = parts[7]
-                    who_user = parts[4]
-                    who_host = parts[5]
-                    uh       = f"{who_nick}!{who_user}@{who_host}"
-                    uah      = f"{who_user}@{who_host}"
-                    
-                    # Handle pending forcelogin first
-                    if self._pending_forcelogin and who_nick.lower() == self._pending_forcelogin[1].lower():
-                        char, nick, chan, net = self._pending_forcelogin
-                        p = await self.engine.db.get_player_any_network(char)
-                        if p:
-                            # Update userhost for the already-logged-in user
-                            await self.engine.db.conn.execute(
-                                "UPDATE players SET userhost=? WHERE id=?",
-                                (uh, p["id"]))
-                            await self.engine.db.conn.commit()
-                            await self.say(f"{char} was forcefully logged in from nick {who_nick}")
-                        self._pending_forcelogin = None
-                        return
-                    
-                    # Auto-login from _prev_online (reconnect tracking)
-                    if self._prev_online:
-                        for saved_uh, uname in list(self._prev_online.items()):
-                            saved_uah = saved_uh.split("!", 1)[1] if "!" in saved_uh else saved_uh
-                            if saved_uah == uah:
-                                p = await self.engine.db.get_player(uname, self.network_name)
-                                if p:
-                                    await self.engine.db.set_online(
-                                        p["id"], who_nick, self.channel, uh)
-                                    log.info(f"[{self.network_name}] Auto-login: {uname} ({uh})")
-                                    self._auto_logged_in.append(who_nick)
-                                del self._prev_online[saved_uh]
-                                break
-                    else:
-                        # Update userhost for already-logged-in users (e.g., after forcelogin)
-                        p = await self.engine.db.get_player_by_nick(who_nick, self.network_name)
-                        if p and p["is_online"]:
-                            await self.engine.db.set_online(p["id"], who_nick, self.channel, uh)
-                            log.info(f"[{self.network_name}] Updated userhost for {p['username']}: {uh}")
+                if len(parts) >= 8 and self._is_chan(parts[3]):
+                    self._members[parts[7].lower()] = f"{parts[7]}!{parts[4]}@{parts[5]}"
                 return
 
             # 315 — end of WHO
             if cmd2 == "315":
-                # Anyone still in _prev_online wasn't in the channel — log them out
-                absent = []
-                for uname in self._prev_online.values():
-                    p = await self.engine.db.get_player(uname, self.network_name)
-                    if p:
-                        await self.engine.db.set_offline(p["id"])
-                        absent.append(p)
-                        log.info(f"[{self.network_name}] {uname} not in channel — logged out")
-                self._prev_online = {}
+                if self._relogin is None or len(parts) < 4 or not self._is_chan(parts[3]):
+                    return
+                logged_in, absent = await self._relogin_members()
                 # Absent questers get a grace period before leaving the quest
                 await self._deliver_local(self.engine.quest_absent(absent, self.channel))
                 # Announce summary then voice
-                logged_in = self._auto_logged_in[:]
-                self._auto_logged_in = []
                 if logged_in:
                     n = len(logged_in)
                     header = (
@@ -406,53 +369,47 @@ class IRCBot:
         command  = parts[1].upper() if len(parts) > 1 else ""
         usernick = prefix.split("!")[0] if "!" in prefix else prefix
 
+        self._track(command, parts, prefix, usernick)
+
         # ── JOIN ─────────────────────────────────────────────────────────────
         if command == "JOIN":
-            if usernick == self.current_nick:
+            if len(parts) < 3 or not self._is_chan(parts[2]): return
+            if usernick.lower() == self.current_nick.lower():
                 log.info(f"[{self.network_name}] Joined {self.channel}.")
                 self._joined = True
-                # Build prev_online map for WHO-based auto-login
-                prev = await self.engine.db.get_previously_online(self.network_name)
-                self._prev_online = {
-                    p["userhost"]: p["username"]
-                    for p in prev if p["userhost"]
-                }
-                self._auto_logged_in = []  # reset for this reconnect cycle
-                if self._prev_online:
-                    log.info(f"[{self.network_name}] {len(self._prev_online)} previously online — sending WHO")
-                    # Small delay: some servers (especially older ircds like DALnet) respond to
-                    # an immediate WHO with an empty 315 because the channel burst hasn't fully
-                    # synced yet.  Two seconds is enough for the memberlist to settle.
-                    await asyncio.sleep(2)
-                    await self._raw(f"WHO {self.channel}")
-                else:
-                    await self.engine.db.mark_all_offline(self.network_name)
-                # mark_joined AFTER setting up prev_online, so tick starts
+                # The WHO tells us who is here, and who of those online before still is
+                self._relogin = await self.engine.db.get_previously_online(self.network_name)
+                log.info(f"[{self.network_name}] {len(self._relogin)} previously online — sending WHO")
+                # Small delay: some servers (especially older ircds like DALnet) respond to
+                # an immediate WHO with an empty 315 because the channel burst hasn't fully
+                # synced yet.  Two seconds is enough for the memberlist to settle.
+                await asyncio.sleep(2)
+                await self._raw(f"WHO {self.channel}")
                 self.engine.mark_joined()
                 self.engine.net_up(self.network_name)
                 return
 
-            # ── Auto-login by userhost when another user joins the channel ──
-            uh = prefix if "!" in prefix else ""
-            if uh and "!" in uh:
-                p = await self.engine.db.get_player_by_userhost(uh, self.network_name)
-                if p:
-                    await self.engine.db.set_online(
-                        p["id"], usernick, self.channel, uh)
-                    log.info(
-                        f"[{self.network_name}] Auto-login: {usernick} ({uh}) → {p['username']}")
-                    await self.say(
-                        f"{usernick} reconnected and was automatically logged in "
-                        f"as {p['username']}."
-                    )
-                    await self.voice_user(usernick)
-                    return
-            
-            # ── Update userhost for already-logged-in users (e.g., after forcelogin) ──
+            if "!" not in prefix: return
+            # Online under the nick of someone who only joins now: we missed them
+            # leaving. (While a relogin is pending, the end of WHO sorts it out.)
             p = await self.engine.db.get_player_by_nick(usernick, self.network_name)
-            if p and p["is_online"] and uh and "!" in uh:
-                await self.engine.db.set_online(p["id"], usernick, self.channel, uh)
-                log.info(f"[{self.network_name}] Updated userhost for {p['username']}: {uh}")
+            if p and p["is_online"]:
+                if self._relogin is not None or p["userhost"] == prefix: return
+                await self.engine.db.set_offline(p["id"])
+                log.info(f"[{self.network_name}] {p['username']} was gone — logged out")
+                await self._deliver_local(self.engine.quest_absent([p], self.channel))
+
+            # ── Auto-login by userhost when a player joins the channel ──
+            p = await self.engine.db.get_player_by_userhost(prefix, self.network_name)
+            if p:
+                await self.engine.db.set_online(p["id"], usernick, self.channel, prefix)
+                log.info(
+                    f"[{self.network_name}] Auto-login: {usernick} ({prefix}) → {p['username']}")
+                await self.say(
+                    f"{usernick} reconnected and was automatically logged in "
+                    f"as {p['username']}."
+                )
+                await self.voice_user(usernick)
             return
 
         # Our own nick change (a regain, or services renaming us): follow it
@@ -476,6 +433,8 @@ class IRCBot:
                 if parts[2].lstrip(":").lower() == self.channel.lower():
                     log.warning(f"[{self.network_name}] No longer in {self.channel}: {line}")
                     self._joined  = False
+                    self._members = {}
+                    self._relogin = None
                     self._join_at = time.time() + 5
                     self.engine.net_down(self.network_name)
                 return
@@ -516,6 +475,7 @@ class IRCBot:
                     await self.engine.on_notice(usernick, self.network_name, text))
 
         elif command == "PART":
+            if len(parts) < 3 or not self._is_chan(parts[2]): return
             await self._deliver_local(
                 await self.engine.on_part(usernick, self.network_name))
 
@@ -531,12 +491,93 @@ class IRCBot:
                 await self._deliver_local(
                     await self.engine.on_nick_change(
                         usernick, new_nick, self.network_name))
+                # Keep the stored host's nick current: auto-login matches all of it
+                p = await self.engine.db.get_player_by_nick(new_nick, self.network_name)
+                if p and p["is_online"] and "!" in prefix:
+                    await self.engine.db.update_userhost(
+                        p["id"], f"{new_nick}!{prefix.split('!', 1)[1]}")
 
         elif command == "KICK":
             kicked = parts[3] if len(parts) > 3 else ""
-            if kicked:
+            if kicked and self._is_chan(parts[2]):
                 await self._deliver_local(
                     await self.engine.on_kick(kicked, self.network_name))
+
+    # ── Who is in the channel ─────────────────────────────────────────────────
+
+    def _is_chan(self, name) -> bool:
+        return name.lstrip(":").lower() == self.channel.lower()
+
+    def _in_channel(self, nick) -> bool:
+        return nick.lower() in self._members
+
+    def _track(self, command, parts, prefix, usernick):
+        """Keep _members in step with the channel (filled by NAMES and WHO)."""
+        who = usernick.lower()
+        if command == "QUIT":
+            self._members.pop(who, None)
+        elif len(parts) < 3:
+            return
+        elif command == "JOIN" and self._is_chan(parts[2]):
+            if who == self.current_nick.lower(): self._members = {}
+            self._members[who] = prefix if "!" in prefix else ""
+        elif command == "PART" and self._is_chan(parts[2]):
+            self._members.pop(who, None)
+        elif command == "KICK" and len(parts) > 3 and self._is_chan(parts[2]):
+            self._members.pop(parts[3].lower(), None)
+        elif command == "NICK" and who in self._members:
+            new  = parts[2].lstrip(":")
+            host = self._members.pop(who).partition("!")[2]
+            self._members[new.lower()] = f"{new}!{host}" if host else ""
+        elif command == "CHGHOST" and len(parts) > 3 and who in self._members:
+            self._members[who] = f"{usernick}!{parts[2]}@{parts[3].lstrip(':')}"
+
+    async def who_login(self, players):
+        """Log `players` back in if a fresh WHO finds them in the channel, out if not."""
+        if not self._joined: return
+        self._relogin = players
+        await self._raw(f"WHO {self.channel}")
+
+    async def _relogin_members(self) -> tuple:
+        """End of WHO: match the waiting players to the people in the channel.
+        Returns (nicks logged in, players logged out)."""
+        db = self.engine.db
+        players = [p for p in [await db.get_player_by_id(x["id"]) for x in self._relogin] if p]
+        self._relogin = None
+        here = {uh for n, uh in self._members.items()
+                if uh and n != self.current_nick.lower()}
+        # One character per nick: with several to choose from, the latest one wins
+        players.sort(key=lambda p: (p["is_online"], p["last_login"]), reverse=True)
+        matched = {}   # nick!user@host -> player
+        for p in players:
+            if p["userhost"] in here: matched.setdefault(p["userhost"], p)
+        # A changed nick: user@host will do, but only if it can't be anyone else
+        # (people behind a bouncer or webchat may share one)
+        host = lambda uh: (uh or "").partition("!")[2]
+        n_players = collections.Counter(host(p["userhost"]) for p in players)
+        n_here    = collections.Counter(host(uh) for uh in here)
+        by_host   = {host(uh): uh for uh in here}
+        for p in players:
+            h = host(p["userhost"])
+            if h and n_players[h] == 1 and n_here[h] == 1:
+                matched.setdefault(by_host[h], p)
+        logged_in, done = [], set()
+        for uh, p in matched.items():
+            nick  = uh.split("!", 1)[0]
+            other = await db.get_player_by_nick(nick, self.network_name)
+            if (other and other["is_online"] and other["id"] != p["id"]
+                    and other["id"] not in {x["id"] for x in players}):
+                continue   # logged in as someone else in the meantime
+            await db.set_online(p["id"], nick, self.channel, uh)
+            log.info(f"[{self.network_name}] Auto-login: {p['username']} ({uh})")
+            logged_in.append(nick)
+            done.add(p["id"])
+        absent = [p for p in players if p["id"] not in done]
+        for p in absent:
+            if p["is_online"]:
+                await db.set_offline(p["id"])
+                log.info(f"[{self.network_name}] {p['username']} not in channel — logged out")
+        return logged_in, absent
 
     async def _recover_nick(self):
         """nick_recover if configured, else a plain NICK."""
@@ -631,6 +672,7 @@ class IRCBot:
                 await reply("Usage: REGISTER <username> <password> <class>")
                 await reply("Example: REGISTER PotHead toke420 420th Level Puffmage")
                 return
+            if not self._in_channel(nick): await reply(f"Join {self.channel} first."); return
             ok, priv, broadcasts = await self.engine.on_register(
                 args[0], self.network_name, nick, self.channel,
                 args[1], " ".join(args[2:]), userhost=userhost)
@@ -642,6 +684,7 @@ class IRCBot:
         elif cmd == "LOGIN":
             if len(args) < 2:
                 await reply("Usage: LOGIN <username> <password>"); return
+            if not self._in_channel(nick): await reply(f"Join {self.channel} first."); return
             ok, msg, broadcasts = await self.engine.on_login(
                 args[0], self.network_name, nick, self.channel,
                 args[1], userhost=userhost)
@@ -684,7 +727,7 @@ class IRCBot:
             await reply(await self.engine.cmd_quest())
 
         elif cmd == "FORCEQUEST":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             bcast = await self.engine.cmd_forcequest()
             if bcast:
                 await self._deliver_local(bcast)
@@ -727,11 +770,11 @@ class IRCBot:
         # ── Admin ─────────────────────────────────────────────────────────────
 
         elif cmd == "HOG":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             await self._deliver_local(await self.engine.cmd_hog(nick, self.network_name))
 
         elif cmd == "PUSH":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if len(args) < 2 or not args[1].lstrip("-").isdigit():
                 await reply("Usage: PUSH <username> <seconds>"); return
             msg, broadcasts = await self.engine.cmd_push(
@@ -740,62 +783,60 @@ class IRCBot:
             await self._deliver_local(broadcasts)
 
         elif cmd == "CHPASS":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if len(args) < 2: await reply("Usage: CHPASS <username> <password>"); return
             await reply(await self.engine.cmd_chpass(args[0], args[1]))
 
         elif cmd == "CHCLASS":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if len(args) < 2: await reply("Usage: CHCLASS <username> <class>"); return
             await reply(await self.engine.cmd_chclass(args[0], " ".join(args[1:])))
 
         elif cmd == "DEL":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if not args: await reply("Usage: DEL <username>"); return
             msg, broadcasts = await self.engine.cmd_del(nick, args[0])
             await reply(msg)
             await self._deliver_local(broadcasts)
 
         elif cmd == "DELOLD":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if not args or not args[0].replace(".", "").isdigit():
                 await reply("Usage: DELOLD <days>"); return
             await reply(await self.engine.cmd_delold(float(args[0])))
 
         elif cmd == "MKADMIN":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if not args: await reply("Usage: MKADMIN <username>"); return
-            await self.engine.db.set_admin(args[0], True)
-            await reply(f"{args[0]} is now an admin.")
+            await reply(await self.engine.cmd_setadmin(args[0], True))
 
         elif cmd == "DELADMIN":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if not args: await reply("Usage: DELADMIN <username>"); return
-            await self.engine.db.set_admin(args[0], False)
-            await reply(f"{args[0]} is no longer an admin.")
+            await reply(await self.engine.cmd_setadmin(args[0], False))
 
         elif cmd == "CHUSER":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if len(args) < 2: await reply("Usage: CHUSER <username> <new name>"); return
             await reply(await self.engine.cmd_chuser(args[0], args[1]))
 
         elif cmd == "PAUSE":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             await reply(self.engine.cmd_pause())
 
         elif cmd == "SILENT":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if not args or args[0] not in ("0","1","2","3"):
                 await reply("Usage: SILENT <0|1|2|3>  (0=all on, 1=no chan, 2=no pm, 3=all off)")
                 return
             await reply(self.engine.cmd_silentmode(int(args[0])))
 
         elif cmd == "RELOGIN":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             await reply(self.engine.cmd_relogin())
 
         elif cmd == "ENDROUND":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             broadcasts = await self.engine.cmd_endround()
             if broadcasts:
                 await reply("Round end scheduled — the realm resets in 60 seconds.")
@@ -804,71 +845,32 @@ class IRCBot:
                 await reply("A round reset is already in progress.")
 
         elif cmd == "IDENTIFY":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             net = args[0] if args else self.network_name
             bot = self.find_bot(net)
             if not bot: await reply(f"No such network {net}."); return
             await reply(await bot.cmd_identify())
 
         elif cmd == "FORCELOGIN":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             if len(args) < 3:
-                await reply("Usage: FORCELOGIN <character> <nick> <network> [userhost]")
+                await reply("Usage: FORCELOGIN <character> <nick> <network>")
                 await reply("Example: FORCELOGIN Manderz Amanda SwiftIRC")
-                await reply("With userhost: FORCELOGIN Manderz Amanda SwiftIRC Amanda!user@host.com")
                 return
-            
-            char_nick = args[0]
-            irc_nick = args[1]
-            net_name = args[2]
-            userhost = args[3] if len(args) > 3 else ""
-            
-            # If no userhost provided, try to find it by checking if nick is in a player record
-            if not userhost:
-                existing_player = await self.engine.db.get_player_by_nick(irc_nick, net_name)
-                if existing_player and existing_player["userhost"]:
-                    userhost = existing_player["userhost"]
-            
-            ok, result = await self.engine.cmd_forcelogin(char_nick, irc_nick, net_name, self.channel, userhost)
-            if ok:
-                if isinstance(result, tuple) and result[0] == "needs_who":
-                    # Need to capture userhost via WHO. The WHO must be sent by the
-                    # bot connected to the *target* network — it's the only one that
-                    # will receive the 352 reply — not necessarily this bot.
-                    _, target_nick, char, chan, net = result
-                    target_bot = self.find_bot(net)
-                    # Use the target network's channel, not the admin's channel.
-                    who_chan = target_bot.channel if target_bot else chan
-                    # Set online immediately, then try to capture userhost via WHO
-                    p = await self.engine.db.get_player_any_network(char)
-                    if p:
-                        await self.engine.db.set_online(p["id"], target_nick, who_chan, userhost="")
-                        bcast = broadcast_net(net, f"{char} has been forcefully logged in from {target_nick} on {net}.")
-                        await self._deliver_local([bcast])
-                    await reply(f"{char} will be forcefully logged in as {target_nick}. Searching for userhost...")
-                    # Send WHO on the target network's bot to capture the userhost.
-                    if target_bot and target_bot._connected:
-                        target_bot._pending_forcelogin = (char, target_nick, who_chan, net)
-                        await target_bot._raw(f"WHO {target_nick}")
-                    else:
-                        await reply(f"Note: {target_nick}'s userhost could not be captured "
-                                    f"(bot not connected to {net}).")
-                else:
-                    msg, broadcasts = result
-                    await reply(msg)
-                    await self._deliver_local(broadcasts)
-                    # Refresh/capture the userhost via WHO on whichever bot is connected
-                    # to the target network — not just when it happens to be this one.
-                    target_bot = self.find_bot(net_name)
-                    if target_bot and target_bot._connected:
-                        target_bot._pending_forcelogin = (char_nick, irc_nick, target_bot.channel, net_name)
-                        await asyncio.sleep(0.5)
-                        await target_bot._raw(f"WHO {irc_nick}")
-            else:
-                await reply(result)
+            bot = self.find_bot(args[2])
+            if not bot: await reply(f"No such network {args[2]}."); return
+            if not bot._in_channel(args[1]):
+                await reply(f"{args[1]} is not in {bot.channel} on {bot.network_name}."); return
+            uh = bot._members[args[1].lower()]
+            if not uh:
+                await reply(f"I don't know {args[1]}'s host yet. Try again in a few seconds."); return
+            msg, broadcasts = await self.engine.cmd_forcelogin(
+                args[0], uh.split("!", 1)[0], bot.network_name, bot.channel, uh)
+            await reply(msg)
+            await bot._deliver_local(broadcasts)
 
         elif cmd == "CLEARQ":
-            if not await self._is_admin(nick): await reply("Access denied."); return
+            if not await self._is_admin(nick, userhost): await reply("Access denied."); return
             count = self._send_queue.qsize()
             self._send_queue = __import__('asyncio').Queue()
             await reply(f"Send queue cleared ({count} messages dropped).")
@@ -876,9 +878,13 @@ class IRCBot:
         else:
             await reply(f"Unknown command '{cmd}'. Send HELP for a list of commands.")
 
-    async def _is_admin(self, nick):
+    async def _is_admin(self, nick, userhost):
+        """The nick alone proves nothing: whoever asks must be in the channel and
+        have the user@host the admin logged in with."""
         p = await self.engine.db.get_player_by_nick(nick, self.network_name)
-        return bool(p and p["is_admin"])
+        if not (p and p["is_admin"] and p["is_online"] and self._in_channel(nick)): return False
+        host = userhost.partition("!")[2]
+        return bool(host) and host == (p["userhost"] or "").partition("!")[2]
 
     async def _deliver_local(self, broadcasts: list):
         """

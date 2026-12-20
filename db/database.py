@@ -204,13 +204,15 @@ class Database:
     async def get_player_by_userhost(self, userhost, network):
         """Find an offline player whose stored userhost matches — for auto-login on JOIN."""
         async with self.conn.execute(
-            "SELECT * FROM players WHERE userhost=? AND network=? AND is_online=0",
+            "SELECT * FROM players WHERE userhost=? AND network=? AND is_online=0"
+            " ORDER BY last_login DESC LIMIT 1",
             (userhost, network)) as c:
             return await c.fetchone()
 
     async def get_player_by_nick(self, nick, network):
         async with self.conn.execute(
-            "SELECT * FROM players WHERE current_nick=? AND network=?", (nick,network)
+            "SELECT * FROM players WHERE current_nick=? AND network=?"
+            " ORDER BY is_online DESC LIMIT 1", (nick,network)
         ) as c: return await c.fetchone()
 
     async def get_online_players(self):
@@ -234,14 +236,9 @@ class Database:
             "UPDATE players SET is_online=0,current_nick=NULL WHERE id=?", (pid,))
         await self.conn.commit()
 
-    async def mark_all_offline(self, network):
-        await self.conn.execute(
-            "UPDATE players SET is_online=0 WHERE network=?", (network,))
-        await self.conn.commit()
-
     async def get_previously_online(self, network):
         async with self.conn.execute(
-            "SELECT * FROM players WHERE network=? AND is_online=1 AND userhost IS NOT NULL AND userhost!=''",
+            "SELECT * FROM players WHERE network=? AND is_online=1",
             (network,)
         ) as c: return await c.fetchall()
 
@@ -256,8 +253,11 @@ class Database:
     async def update_position(self, pid, x, y):
         await self.conn.execute("UPDATE players SET pos_x=?,pos_y=? WHERE id=?", (x,y,pid))
 
-    async def update_ttl(self, pid, ttl):
-        await self.conn.execute("UPDATE players SET ttl=? WHERE id=?", (max(0,ttl),pid))
+    async def reduce_ttl(self, pid, seconds):
+        """Take seconds off the clock (never below 0). Relative on purpose: writing
+        back a TTL read earlier would undo whatever changed it in between."""
+        await self.conn.execute(
+            "UPDATE players SET ttl=MAX(0,ttl-?) WHERE id=?", (seconds,pid))
 
     async def add_penalty(self, pid, seconds, col=None):
         """Add seconds to TTL. If col is given (e.g. 'pen_mesg'), also update that counter."""
@@ -377,9 +377,9 @@ class Database:
         await self.conn.commit()
         return count
 
-    async def set_admin(self, username, is_admin):
+    async def set_admin(self, pid, is_admin):
         await self.conn.execute(
-            "UPDATE players SET is_admin=? WHERE username=?", (int(is_admin),username))
+            "UPDATE players SET is_admin=? WHERE id=?", (int(is_admin),pid))
         await self.conn.commit()
 
     async def update_username(self, pid, new_username):

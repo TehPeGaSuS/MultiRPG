@@ -125,8 +125,8 @@ Identify the bot to services on a network (default: the one you're messaging fro
 /msg MultiRPG IDENTIFY DALnet
 ```
 
-### `FORCELOGIN <character> <nick> <network> [userhost]`
-Log a character in as the given IRC nick, without their password. The network must be the one the character was registered on. If you leave out the userhost, the bot looks it up with WHO.
+### `FORCELOGIN <character> <nick> <network>`
+Log a character in as the given IRC nick, without their password. The network must be the one the character was registered on. The nick must be in the channel there, and not already logged in as another character.
 
 ```
 /msg MultiRPG FORCELOGIN Manderz Amanda SwiftIRC
