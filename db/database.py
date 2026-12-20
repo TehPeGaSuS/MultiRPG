@@ -209,6 +209,13 @@ class Database:
             (userhost, network)) as c:
             return await c.fetchone()
 
+    async def get_players_by_host(self, host, network):
+        """Every player, online or not, whose stored userhost has this user@host."""
+        async with self.conn.execute(
+            "SELECT * FROM players WHERE network=? AND instr(userhost,'!')>0"
+            " AND substr(userhost,instr(userhost,'!')+1)=?", (network, host)) as c:
+            return await c.fetchall()
+
     async def get_player_by_nick(self, nick, network):
         async with self.conn.execute(
             "SELECT * FROM players WHERE current_nick=? AND network=?"

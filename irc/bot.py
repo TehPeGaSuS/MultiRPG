@@ -400,7 +400,8 @@ class IRCBot:
                 await self._deliver_local(self.engine.quest_absent([p], self.channel))
 
             # ── Auto-login by userhost when a player joins the channel ──
-            p = await self.engine.db.get_player_by_userhost(prefix, self.network_name)
+            p = (await self.engine.db.get_player_by_userhost(prefix, self.network_name)
+                 or await self._player_by_host(prefix))
             if p:
                 await self.engine.db.set_online(p["id"], usernick, self.channel, prefix)
                 log.info(
@@ -531,6 +532,18 @@ class IRCBot:
             self._members[new.lower()] = f"{new}!{host}" if host else ""
         elif command == "CHGHOST" and len(parts) > 3 and who in self._members:
             self._members[who] = f"{usernick}!{parts[2]}@{parts[3].lstrip(':')}"
+
+    async def _player_by_host(self, prefix):
+        """The offline player to log in for someone who joined on another nick.
+        user@host will do, but only if it can't be anyone else: one character has
+        it, and nobody else in the channel does."""
+        if self._relogin is not None: return None   # not everyone's host is known yet
+        host = prefix.partition("!")[2]
+        if sum(uh.partition("!")[2] == host for uh in self._members.values()) != 1:
+            return None
+        players = await self.engine.db.get_players_by_host(host, self.network_name)
+        if len(players) != 1 or players[0]["is_online"]: return None
+        return players[0]
 
     async def who_login(self, players):
         """Log `players` back in if a fresh WHO finds them in the channel, out if not."""
